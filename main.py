@@ -17,7 +17,29 @@ URLS = {
 console = Console()
 
 # ------------------------------------------------------------------
-# tiny parsers
+# pretty helpers
+# ------------------------------------------------------------------
+def _human_bytes(b: int) -> str:
+    """Return 176247614 → '168.1 MB'"""
+    for unit in ("B", "KB", "MB", "GB"):
+        if b < 1024:
+            return f"{b:.1f} {unit}"
+        b /= 1024
+    return f"{b:.1f} TB"
+
+
+def _sec_to_hmm(s: str) -> str:
+    """'84857' → '23:34'  (hours:minutes)"""
+    try:
+        s = int(s)
+    except ValueError:
+        return s
+    h, m = divmod(s, 3600)
+    return f"{h}:{m:02d}"
+
+
+# ------------------------------------------------------------------
+# parsers
 # ------------------------------------------------------------------
 def parse_stats(text: str):
     ports = {}
@@ -36,23 +58,19 @@ def parse_stats(text: str):
 
 
 def parse_wifi(text: str):
-    # <tr><td>SSID1</td><td>5542360</td><td>1101734730</td><td>...</td></tr>
+    # <tr><td>SSID1</td><td>5619590</td><td>1112416383</td><td>1526</td><td>2</td><td>7599059</td><td>577894960</td><td>0</td><td>0</td></tr>
     cols = [c.strip("<>/td") for c in text.split("<td>") if c.strip()]
+    if len(cols) < 9:
+        return {}
+    names = ["ssid", "txpkt", "txbyte", "txerr", "txdrop", "rxpkt", "rxbyte", "rxerr", "rxdrop"]
     wifi = {}
-    # walk through cells until we find the first integer
-    it = iter(cols)
-    for cell in it:
-        if cell.isdigit():
-            wifi["txpkt"] = int(cell)
-            break
-    # continue grabbing the next 3 numeric cells
-    for k in ["txbyte", "rxpkt", "rxbyte"]:
-        for cell in it:
-            if cell.isdigit():
-                wifi[k] = int(cell)
-                break
-    wifi["ssid"] = cols[0] if cols else "SSID1"
+    for idx, name in enumerate(names):
+        try:
+            wifi[name] = int(cols[idx]) if idx > 0 else cols[idx]
+        except ValueError:
+            wifi[name] = 0
     return wifi
+
 
 def parse_dhcp(text: str):
     devs = []
@@ -66,6 +84,7 @@ def parse_dhcp(text: str):
                 continue
             k, v = kv.split("=", 1)
             data[k] = v
+        data["liveTime"] = _sec_to_hmm(data.get("liveTime", ""))
         devs.append(data)
     return devs
 
@@ -76,19 +95,22 @@ def parse_dhcp(text: str):
 def build_port_table(ports, old):
     t = Table(title="Port statistics")
     t.add_column("Port")
-    for col in ["rx pkt", "rx byte", "tx pkt", "tx byte"]:
+    for col in ["TX Mbps", "TX MB", "RX Mbps", "RX MB"]:
         t.add_column(col, justify="right")
     for name, p in ports.items():
         prev = old.get(name, {})
-        row = [name]
-        for k in ["rx_packets", "rx_bytes", "tx_packets", "tx_bytes"]:
-            val = p.get(k, 0)
-            old_val = prev.get(k, 0)
-            txt = Text(str(val))
-            if val != old_val:
-                txt.stylize("bold magenta")
-            row.append(txt)
-        t.add_row(*row)
+        # compute delta over 1 s → Mbps
+        rx_b, tx_b = p.get("rx_bytes", 0), p.get("tx_bytes", 0)
+        old_rx, old_tx = prev.get("rx_bytes", 0), prev.get("tx_bytes", 0)
+        rx_mbps = (rx_b - old_rx) * 8 / 1_000_000
+        tx_mbps = (tx_b - old_tx) * 8 / 1_000_000
+        t.add_row(
+            name,
+            f"{rx_mbps:.1f}",
+            _human_bytes(rx_b),
+            f"{tx_mbps:.1f}",
+            _human_bytes(tx_b),
+        )
     return t
 
 
@@ -96,18 +118,31 @@ def build_wifi_table(wifi, old):
     t = Table(title="Wireless SSID1")
     t.add_column("")
     t.add_column("TX pkt", justify="right")
-    t.add_column("TX byte", justify="right")
+    t.add_column("TX MB", justify="right")
+    t.add_column("TX Mbps", justify="right")
+    t.add_column("TX err/drop", justify="right")
     t.add_column("RX pkt", justify="right")
-    t.add_column("RX byte", justify="right")
-    row = []
-    for k in ["txpkt", "txbyte", "rxpkt", "rxbyte"]:
-        val = wifi.get(k, 0)
-        old_val = old.get(k, 0)
-        txt = Text(str(val))
-        if val != old_val:
-            txt.stylize("bold cyan")
-        row.append(txt)
-    t.add_row("SSID1", *row)
+    t.add_column("RX MB", justify="right")
+    t.add_column("RX Mbps", justify="right")
+    t.add_column("RX err/drop", justify="right")
+
+    prev = old or {}
+    tx_b, rx_b = wifi.get("txbyte", 0), wifi.get("rxbyte", 0)
+    old_tx, old_rx = prev.get("txbyte", 0), prev.get("rxbyte", 0)
+    tx_mbps = (tx_b - old_tx) * 8 / 1_000_000
+    rx_mbps = (rx_b - old_rx) * 8 / 1_000_000
+
+    t.add_row(
+        wifi.get("ssid", "SSID1"),
+        str(wifi.get("txpkt", 0)),
+        _human_bytes(tx_b),
+        f"{tx_mbps:.1f}",
+        f"{wifi.get('txerr', 0)}/{wifi.get('txdrop', 0)}",
+        str(wifi.get("rxpkt", 0)),
+        _human_bytes(rx_b),
+        f"{rx_mbps:.1f}",
+        f"{wifi.get('rxerr', 0)}/{wifi.get('rxdrop', 0)}",
+    )
     return t
 
 
@@ -116,7 +151,7 @@ def build_dhcp_table(devices):
     t.add_column("IP")
     t.add_column("MAC")
     t.add_column("Name")
-    t.add_column("Live (s)")
+    t.add_column("Live")
     for d in devices:
         t.add_row(
             d.get("ipAddr", ""),
